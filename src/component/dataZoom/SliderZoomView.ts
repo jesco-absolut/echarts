@@ -47,6 +47,8 @@ import tokens from '../../visual/tokens';
 import { isOrdinalScale, isTimeScale } from '../../scale/helper';
 import { AxisProxyWindow } from './AxisProxy';
 import type Scale from '../../scale/Scale';
+import { hasBreaks } from '../../scale/break';
+import { createScaleByModel } from '../../coord/axisHelper';
 
 
 const Rect = graphic.Rect;
@@ -137,6 +139,8 @@ class SliderZoomView extends DataZoomView {
     private _shadowSize: number[];
     private _shadowPolygonPts: number[][];
     private _shadowPolylinePts: number[][];
+    private _shadowScale: Scale;
+    private _shadowHasBreaks: boolean;
 
     init(ecModel: GlobalModel, api: ExtensionAPI) {
         this.api = api;
@@ -370,6 +374,8 @@ class SliderZoomView extends DataZoomView {
         const oldSize = this._shadowSize || [];
         const seriesModel = info.series;
         const data = seriesModel.getRawData();
+        const scale = info.thisAxis.scale;
+        const hasAxisBreaks = hasBreaks(scale);
         const candlestickDim = seriesModel.getShadowDim && seriesModel.getShadowDim();
         const otherDim: string = candlestickDim && data.getDimensionInfo(candlestickDim)
             ? seriesModel.getShadowDim() // @see candlestick
@@ -385,6 +391,7 @@ class SliderZoomView extends DataZoomView {
         if (
             data !== this._shadowData || otherDim !== this._shadowDim
             || size[0] !== oldSize[0] || size[1] !== oldSize[1]
+            || scale !== this._shadowScale || hasAxisBreaks || this._shadowHasBreaks
         ) {
             const thisDataExtent = data.getDataExtent(info.thisDim);
             let otherDataExtent = data.getDataExtent(otherDim);
@@ -402,6 +409,16 @@ class SliderZoomView extends DataZoomView {
             const step = thisShadowExtent[1] / (Math.max(1, data.count() - 1));
             const normalizationConstant = size[0] / (thisDataExtent[1] - thisDataExtent[0]);
             const isTimeAxis = info.thisAxis.type === 'time';
+            // The axis scale accounts for breaks; keep the legacy raw-data mapping otherwise.
+            const useAxisScale = isTimeAxis && hasAxisBreaks;
+            // The shadow spans the unzoomed extent, including when the main axis is zoomed.
+            const shadowScale = useAxisScale
+                ? createScaleByModel(info.thisAxis.model, 'time', true)
+                : null;
+            if (shadowScale) {
+                const extent = scale.rawExtentInfo.makeNoZoom();
+                shadowScale.setExtent(extent[0], extent[1]);
+            }
             let thisCoord = -step;
 
             // Optimize for large data shadow
@@ -410,13 +427,23 @@ class SliderZoomView extends DataZoomView {
 
             data.each([info.thisDim, otherDim], function (thisValue: ParsedValue, otherValue: ParsedValue, index) {
                 if (stride > 0 && (index % stride)) {
+                    // Preserve discontinuities even when the NaN sample is decimated.
+                    if (useAxisScale && (otherValue == null || isNaN(otherValue as number) || otherValue === '')) {
+                        if (!lastIsEmpty && linePoints.length) {
+                            areaPoints.push([areaPoints[areaPoints.length - 1][0], 0]);
+                            linePoints.push([linePoints[linePoints.length - 1][0], 0]);
+                        }
+                        lastIsEmpty = true;
+                    }
                     if (!isTimeAxis) {
                         thisCoord += step;
                     }
                     return;
                 }
 
-                thisCoord = isTimeAxis
+                thisCoord = useAxisScale
+                    ? shadowScale.normalize(shadowScale.parse(thisValue)) * size[0]
+                    : isTimeAxis
                     ? (+thisValue - thisDataExtent[0]) * normalizationConstant
                     : thisCoord + step;
 
@@ -455,6 +482,8 @@ class SliderZoomView extends DataZoomView {
         this._shadowData = data;
         this._shadowDim = otherDim;
         this._shadowSize = [size[0], size[1]];
+        this._shadowScale = scale;
+        this._shadowHasBreaks = hasAxisBreaks;
 
         const dataZoomModel = this.dataZoomModel;
 
